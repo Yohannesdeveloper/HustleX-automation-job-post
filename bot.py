@@ -19,7 +19,7 @@ from typing import List, Optional, Tuple, Union
 from dotenv import load_dotenv
 from telethon import TelegramClient, events, functions, utils
 from telethon.errors import FloodWaitError
-from telethon.tl.types import MessageMediaWebPage
+from telethon.tl.types import MessageEntityBold, MessageMediaWebPage
 
 logging.basicConfig(
     level=logging.INFO,
@@ -69,11 +69,15 @@ def load_config() -> dict:
     return {
         "api_id": int(api_id_raw),
         "api_hash": api_hash,
-        "session_name": os.getenv("SESSION_NAME", "hustlex_reposter").strip() or "hustlex_reposter",
+        # Use a separate session authenticated as a real Telegram user, not as a bot.
+        "session_name": os.getenv("SESSION_NAME", "hustlex_user_session").strip() or "hustlex_user_session",
         "source_channels": source_channels,
         "target_channel": target_channel,
         "keywords": keywords,
-        "custom_footer": os.getenv("CUSTOM_FOOTER", "").strip(),
+        "custom_header": os.getenv("CUSTOM_HEADER", "").strip().replace("\\n", "\n"),
+        "custom_footer": os.getenv("CUSTOM_FOOTER", "").strip().replace("\\n", "\n"),
+        "include_source": os.getenv("INCLUDE_SOURCE_ATTRIBUTION", "true").strip().lower()
+        in ("1", "true", "yes", "on"),
         "dedup_db": os.getenv("DEDUP_DB", "seen_jobs.db").strip() or "seen_jobs.db",
         "dedup_days": int(os.getenv("DEDUP_DAYS", "30").strip() or "30"),
         "dedup_similarity": float(os.getenv("DEDUP_SIMILARITY", "0.85").strip() or "0.85"),
@@ -306,28 +310,76 @@ def matches_keywords(text: str, keywords: List[str]) -> bool:
     return any(kw in lowered for kw in keywords)
 
 
+def _shift_entities_utf16(entities, offset_delta: int):
+    """Shift all entity offsets by a positive UTF-16 delta."""
+    if not entities or offset_delta <= 0:
+        return list(entities) if entities else []
+    shifted = []
+    for ent in entities:
+        cloned = _clone_entity_with_range(
+            ent,
+            getattr(ent, "offset", 0) + offset_delta,
+            getattr(ent, "length", 0),
+        )
+        if cloned is not None:
+            shifted.append(cloned)
+    return shifted
+
+
 def build_text_and_entities(
-    message_text: str, entities, custom_footer: str, max_length: int = 4096
+    message_text: str,
+    entities,
+    custom_footer: str,
+    max_length: int = 4096,
+    source_channels: Optional[List[Union[int, str]]] = None,
+    custom_header: str = "",
+    source_label: Optional[str] = None,
 ):
-    """Append optional custom footer at the bottom while preserving formatting entities."""
-    body = (message_text or "").rstrip()
-    if not custom_footer:
-        return body[:max_length], entities
+    """Strip non-apply/non-form links, then add optional header, source attribution, and footer."""
+    cleaned_body, cleaned_entities = strip_non_apply_links(
+        message_text or "", entities, source_channels=source_channels
+    )
+    body = cleaned_body.strip()
 
-    suffix = f"\n\n{custom_footer}" if body else custom_footer
-    if len(body) + len(suffix) > max_length:
-        allowed_body = max(0, max_length - len(suffix) - 3)
-        body = (body[:allowed_body].rstrip() + "...") if allowed_body > 0 else ""
-        if entities:
-            entities = [
-                ent
-                for ent in entities
-                if getattr(ent, "offset", 0) + getattr(ent, "length", 0) <= len(body)
-            ]
-        suffix = f"\n\n{custom_footer}" if body else custom_footer
+    header = (custom_header or "").strip()
+    footer_parts: List[str] = []
+    cleaned_source = (source_label or "").strip()
+    if cleaned_source and cleaned_source.lower() != "unknown":
+        footer_parts.append(f"📌 From: {cleaned_source}")
+    if (custom_footer or "").strip():
+        footer_parts.append(custom_footer.strip())
+    footer_block = "\n\n".join(footer_parts)
 
-    text = f"{body}{suffix}"
-    return text, entities
+    prefix = f"{header}\n\n" if (header and (body or footer_block)) else header
+    suffix = f"\n\n{footer_block}" if (footer_block and body) else footer_block
+
+    if len(prefix) + len(body) + len(suffix) > max_length:
+        allowed_body = max(0, max_length - len(prefix) - len(suffix) - 3)
+        if allowed_body > 0 and body:
+            body = body[:allowed_body].rstrip() + "..."
+            cleaned_entities = _clip_entities_utf16(cleaned_entities, body)
+        else:
+            body = ""
+            cleaned_entities = None
+        prefix = f"{header}\n\n" if (header and (body or footer_block)) else header
+        suffix = f"\n\n{footer_block}" if (footer_block and body) else footer_block
+
+    text = f"{prefix}{body}{suffix}"
+    if len(text) > max_length:
+        text = text[:max_length]
+
+    final_entities: List = []
+    if header:
+        header_u16 = _utf16_len(header)
+        if header_u16 <= _utf16_len(text):
+            final_entities.append(MessageEntityBold(offset=0, length=header_u16))
+
+    if body and cleaned_entities:
+        body_offset_u16 = _utf16_len(prefix)
+        final_entities.extend(_shift_entities_utf16(cleaned_entities, body_offset_u16))
+
+    final_entities = _clip_entities_utf16(final_entities, text)
+    return text, (final_entities or None)
 
 
 async def send_with_retry(coro_factory, max_retries: int = 3):
@@ -354,9 +406,518 @@ async def send_with_retry(coro_factory, max_retries: int = 3):
             await asyncio.sleep(delay)
 
 
+_FORM_URL_PATTERNS = (
+    "docs.google.com/forms",
+    "forms.gle/",
+    "forms.office.com/",
+    "forms.microsoft.com/",
+    "typeform.com/",
+    "jotform.com/",
+    "tally.so/",
+    "airtable.com/app",
+    "airtable.com/shr",
+    "airtable.com/pag",
+    "surveymonkey.com/",
+    "kobotoolbox.org/",
+    "form.jotform",
+    "forms.app/",
+    "wufoo.com/",
+)
+
+_JOB_PORTAL_URL_PATTERNS = (
+    "greenhouse.io/",
+    "lever.co/",
+    "workable.com/",
+    "smartrecruiters.com/",
+    "myworkdayjobs.com/",
+    "breezy.hr/",
+    "ashbyhq.com/",
+    "bamboohr.com/",
+    "linkedin.com/jobs/",
+    "indeed.com/",
+    "glassdoor.com/job",
+    "ethiojobs.net/",
+    "geezjobs.com/",
+    "effoysira.com/",
+    "dereja.com/",
+    "afriworket.com/",
+    "haile.com/",
+)
+
+_SOCIAL_OR_CHANNEL_DOMAINS = (
+    "t.me/",
+    "telegram.me/",
+    "telegram.dog/",
+    "youtube.com/",
+    "youtu.be/",
+    "tiktok.com/",
+    "instagram.com/",
+    "facebook.com/",
+    "fb.me/",
+    "fb.com/",
+    "x.com/",
+    "twitter.com/",
+    "whatsapp.com/channel",
+    "chat.whatsapp.com/",
+    "discord.gg/",
+    "discord.com/invite",
+    "linktr.ee/",
+    "linkedin.com/company",
+    "linkedin.com/in/",
+)
+
+_APPLY_CONTEXT_WORDS = (
+    "apply",
+    "application",
+    "form",
+    "register",
+    "registration",
+    "submit",
+    "cv",
+    "resume",
+    "vacancy",
+    "career",
+    "portal",
+    "hire",
+    "job link",
+)
+
+_PROMO_CONTEXT_WORDS = (
+    "join",
+    "subscribe",
+    "follow",
+    "share",
+    "advertise",
+    "promo",
+    "channel",
+    "group",
+    "community",
+    "telegram",
+    "youtube",
+    "tiktok",
+    "instagram",
+    "facebook",
+    "twitter",
+    "for more",
+    "more jobs",
+    "more vacanc",
+    "stay tuned",
+    "contact admin",
+    "dm for",
+)
+
+_URL_IN_TEXT_RE = re.compile(
+    r"(?:https?://|www\.)[^\s<>()]+|(?:t\.me|telegram\.me|forms\.gle|youtu\.be)/[^\s<>()]+",
+    re.IGNORECASE,
+)
+_BARE_DOMAIN_RE = re.compile(
+    r"(?<![@\w/.-])(?:[A-Za-z0-9-]+\.)+(?:com|net|org|et|io|co|me|info|app|xyz|tv)(?:/[^\s<>()|]*)?(?![\w.-])",
+    re.IGNORECASE,
+)
+_STANDALONE_MENTION_RE = re.compile(r"(?<![\w.])@[A-Za-z0-9_]{4,}")
+_PROMO_ONLY_LINE_RE = re.compile(
+    r"^[\s\W_]*(?:join|follow|subscribe|share|visit|find\s+us|connect|for\s+more|"
+    r"more\s+jobs|more\s+vacanc|our\s+channel|telegram|channel|admin|dm\s+for|"
+    r"advertisement|promo|contact\s+us\s+on\s+telegram|link|source|via|credit|"
+    r"from|posted\s+by|reposted\s+from|watch|website|prohub)"
+    r"[\s\w,:;|/•·\-–—!.\U00010000-\U0010ffff]*$",
+    re.IGNORECASE,
+)
+_STANDALONE_PROMO_LINE_RE = re.compile(
+    r"^[\s\W_]*(?:share\s+(?:to|with)\s+(?:your\s+)?friends?|join\s+(?:our\s+)?(?:channel|group|us)|"
+    r"follow\s+us|subscribe(?:\s+to\s+our\s+channel)?|for\s+more\s+jobs?|"
+    r"more\s+jobs?\s*:?|more\s+vacanc(?:y|ies)\s*:?|contact\s+admin|dm\s+for\s+promo)"
+    r"[\s\W_\U00010000-\U0010ffff]*$",
+    re.IGNORECASE,
+)
+_ATTRIBUTION_LINE_RE = re.compile(
+    r"^[\s\W_]*(?:from|source|via|credit|posted\s+by|reposted\s+from)\s*:",
+    re.IGNORECASE,
+)
+_HASHTAG_ONLY_LINE_RE = re.compile(
+    r"^(?:\s*#[A-Za-z0-9_]+[\s,|•·\-–—]*)+\s*$"
+)
+
+
+def _utf16_len(s: str) -> int:
+    return len(s.encode("utf-16-le")) // 2
+
+
+def _utf16_index_map(text: str) -> List[int]:
+    """Map each Python char index (0..len(text)) to its UTF-16 code-unit offset."""
+    mapping = [0] * (len(text) + 1)
+    pos = 0
+    for i, ch in enumerate(text):
+        mapping[i] = pos
+        pos += 2 if ord(ch) > 0xFFFF else 1
+    mapping[len(text)] = pos
+    return mapping
+
+
+def _clip_entities_utf16(entities, text: str):
+    if not entities:
+        return entities
+    limit = _utf16_len(text)
+    return [
+        ent
+        for ent in entities
+        if getattr(ent, "offset", 0) + getattr(ent, "length", 0) <= limit
+    ]
+
+
+def _clone_entity_with_range(ent, new_offset: int, new_length: int):
+    cls = type(ent)
+    kwargs = {"offset": new_offset, "length": new_length}
+    if hasattr(ent, "url") and getattr(ent, "url", None) is not None:
+        kwargs["url"] = ent.url
+    if hasattr(ent, "language") and getattr(ent, "language", None) is not None:
+        kwargs["language"] = ent.language
+    try:
+        return cls(**kwargs)
+    except Exception:
+        return None
+
+
+_TG_URL_RE = re.compile(
+    r"^(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/([^/?#]+)(?:/([^?#]*))?",
+    re.IGNORECASE,
+)
+_TG_NON_USER_HANDLES = frozenset({"joinchat", "c", "s", "addstickers", "addemoji", "share", "iv", "proxy"})
+_NON_APPLY_ANCHOR_WORDS = (
+    "bookmark",
+    "comment",
+    "join",
+    "subscribe",
+    "follow",
+    "share",
+    "advertise",
+    "promo",
+    "channel",
+    "community",
+    "group",
+)
+
+
+def is_apply_or_form_link(
+    url: str,
+    anchor_text: str = "",
+    context_text: str = "",
+    source_handles: Optional[set] = None,
+) -> bool:
+    """Return True if a URL is a job application link or form rather than a channel/promo link."""
+    url_norm = (url or "").strip().lower()
+    if not url_norm:
+        return False
+
+    if url_norm.startswith("mailto:"):
+        return True
+
+    tg_match = _TG_URL_RE.match(url_norm)
+    tg_handle = tg_match.group(1).lower() if tg_match else ""
+    tg_subpath = (tg_match.group(2) or "").strip("/") if tg_match else ""
+
+    if source_handles and tg_handle and tg_handle in source_handles:
+        return False
+
+    # Always keep known form builders and ATS/job portals
+    if any(pat in url_norm for pat in _FORM_URL_PATTERNS):
+        return True
+    if any(pat in url_norm for pat in _JOB_PORTAL_URL_PATTERNS):
+        return True
+
+    anchor_low = (anchor_text or "").lower()
+    context_low = (context_text or "").lower()
+
+    # Reject channel / social / invite links unless explicitly marked as an apply/form/detail bot or HR contact
+    is_social = any(dom in url_norm for dom in _SOCIAL_OR_CHANNEL_DOMAINS)
+    if is_social:
+        if not tg_match:
+            return False
+        if any(w in anchor_low for w in _NON_APPLY_ANCHOR_WORDS):
+            return False
+        if tg_handle.startswith("+") or tg_handle in _TG_NON_USER_HANDLES:
+            return False
+
+        is_tg_bot_or_app = (
+            "bot" in tg_handle
+            or "start=" in url_norm
+            or "startapp=" in url_norm
+            or tg_subpath in ("apply", "app", "applicantapp")
+        )
+        if is_tg_bot_or_app:
+            return any(
+                w in anchor_low
+                for w in ("apply", "form", "application", "register", "detail", "ዝርዝር", "አመልክት", "view", "open")
+            )
+
+        # Direct Telegram HR/recruiter username link (e.g. t.me/RecruiterHandle) with explicit Apply label
+        is_direct_user_link = not tg_subpath and "thread=" not in url_norm
+        if is_direct_user_link:
+            return any(w in anchor_low for w in ("apply", "application", "register", "አመልክት"))
+
+        return False
+
+    # Explicit promo wording on anchor -> drop
+    if any(w in anchor_low for w in ("join", "subscribe", "follow", "share", "advertise", "promo")):
+        return False
+
+    # Keep URLs whose path/subdomain clearly looks like an apply/form/career page
+    if any(
+        tok in url_norm
+        for tok in (
+            "/apply",
+            "/application",
+            "/form",
+            "/register",
+            "/registration",
+            "/career",
+            "/careers",
+            "/job/",
+            "/jobs/",
+            "/vacanc",
+            "apply.",
+            "careers.",
+            "jobs.",
+            "form.",
+            "forms.",
+        )
+    ):
+        return True
+
+    # Keep if anchor text or immediate surrounding line signals applying / form submission
+    if any(w in anchor_low for w in _APPLY_CONTEXT_WORDS):
+        return True
+    if any(w in context_low for w in _APPLY_CONTEXT_WORDS) and not any(
+        p in context_low for p in _PROMO_CONTEXT_WORDS
+    ):
+        return True
+
+    return False
+
+
+def strip_non_apply_links(
+    message_text: str,
+    entities,
+    source_channels: Optional[List[Union[int, str]]] = None,
+):
+    """Remove non-apply/non-form links and @channel mentions while keeping apply links, forms, emails, and formatting."""
+    text = message_text or ""
+    if not text:
+        return "", entities
+
+    source_handles = {
+        str(ch).lstrip("@").lower()
+        for ch in (source_channels or [])
+        if isinstance(ch, str) and ch.strip()
+    }
+
+    u16_map = _utf16_index_map(text)
+    # Build inverse map UTF-16 offset -> char index
+    u16_to_char = {u16_off: idx for idx, u16_off in enumerate(u16_map)}
+
+    # Track character ranges to remove: list of (start_char, end_char)
+    remove_ranges: List[Tuple[int, int]] = []
+    # Track entity indices to drop (e.g., stripped text_link / url / mention)
+    dropped_entity_indices = set()
+    kept_link_char_ranges: List[Tuple[int, int]] = []
+
+    def line_context(start_idx: int, end_idx: int) -> str:
+        line_start = text.rfind("\n", 0, start_idx) + 1
+        line_end = text.find("\n", end_idx)
+        if line_end == -1:
+            line_end = len(text)
+        return text[line_start:line_end]
+
+    # 1. Inspect Telegram entities first (text_link, url, mention)
+    ent_list = list(entities) if entities else []
+    for i, ent in enumerate(ent_list):
+        ent_name = type(ent).__name__
+        off = getattr(ent, "offset", 0)
+        length = getattr(ent, "length", 0)
+        s_char = u16_to_char.get(off)
+        e_char = u16_to_char.get(off + length)
+        if s_char is None or e_char is None:
+            continue
+        ent_text = text[s_char:e_char]
+        ctx = line_context(s_char, e_char)
+
+        if ent_name == "MessageEntityTextUrl":
+            url = getattr(ent, "url", "") or ""
+            if is_apply_or_form_link(url, anchor_text=ent_text, context_text=ctx, source_handles=source_handles):
+                kept_link_char_ranges.append((s_char, e_char))
+            else:
+                dropped_entity_indices.add(i)
+                # Remove promo anchor text if it's purely a link label/channel promo
+                if any(
+                    w in ent_text.lower()
+                    for w in ("join", "subscribe", "follow", "channel", "click here", "here", "t.me", "telegram", "@")
+                ):
+                    remove_ranges.append((s_char, e_char))
+        elif ent_name == "MessageEntityUrl":
+            if is_apply_or_form_link(ent_text, anchor_text="", context_text=ctx, source_handles=source_handles):
+                kept_link_char_ranges.append((s_char, e_char))
+            else:
+                dropped_entity_indices.add(i)
+                remove_ranges.append((s_char, e_char))
+        elif ent_name == "MessageEntityMention":
+            dropped_entity_indices.add(i)
+            remove_ranges.append((s_char, e_char))
+
+    def overlaps_kept(s: int, e: int) -> bool:
+        return any(s < ke and e > ks for ks, ke in kept_link_char_ranges)
+
+    # 2. Catch any plain-text URLs that did not have entities
+    for match in _URL_IN_TEXT_RE.finditer(text):
+        s, e = match.span()
+        # Trim trailing sentence punctuation
+        raw_url = match.group(0)
+        trimmed = raw_url.rstrip(".,;:!?)")
+        e = s + len(trimmed)
+        if e <= s or overlaps_kept(s, e):
+            continue
+        ctx = line_context(s, e)
+        if is_apply_or_form_link(trimmed, anchor_text="", context_text=ctx, source_handles=source_handles):
+            kept_link_char_ranges.append((s, e))
+        else:
+            remove_ranges.append((s, e))
+
+    # 3. Catch bare domains on non-apply lines (e.g. afriworket.com, prohubethiopia.com)
+    for match in _BARE_DOMAIN_RE.finditer(text):
+        s, e = match.span()
+        if overlaps_kept(s, e):
+            continue
+        domain_str = match.group(0)
+        ctx = line_context(s, e)
+        # Never keep domains inside attribution lines ("From: afriworket.com | @...")
+        if _ATTRIBUTION_LINE_RE.match(ctx):
+            remove_ranges.append((s, e))
+            continue
+        if is_apply_or_form_link(f"https://{domain_str}", anchor_text="", context_text=ctx, source_handles=source_handles):
+            kept_link_char_ranges.append((s, e))
+        else:
+            remove_ranges.append((s, e))
+
+    # 4. Catch any plain-text @channel mentions (emails like hr@company.com are ignored)
+    for match in _STANDALONE_MENTION_RE.finditer(text):
+        s, e = match.span()
+        if overlaps_kept(s, e):
+            continue
+        remove_ranges.append((s, e))
+
+    # 5. Remove whole attribution lines ("From: ...", "Source: ..."), standalone promo lines,
+    #    and hashtag-only footer lines ("#Freelance #ProHubEthiopia #EthiopiaJobs")
+    line_pos = 0
+    for line in text.splitlines(keepends=True):
+        line_len = len(line)
+        stripped = line.rstrip("\r\n")
+        low_stripped = stripped.lower()
+        has_apply_hint = any(
+            w in low_stripped for w in ("apply", "form", "mailto:", "forms.gle", "docs.google.com/forms")
+        )
+        if _ATTRIBUTION_LINE_RE.match(stripped) and ("@" in stripped or "." in stripped or "|" in stripped):
+            remove_ranges.append((line_pos, line_pos + line_len))
+        elif _STANDALONE_PROMO_LINE_RE.match(stripped):
+            remove_ranges.append((line_pos, line_pos + line_len))
+        elif not has_apply_hint and _HASHTAG_ONLY_LINE_RE.match(stripped):
+            remove_ranges.append((line_pos, line_pos + line_len))
+        line_pos += line_len
+
+    # Merge overlapping removal ranges
+    if remove_ranges:
+        remove_ranges.sort()
+        merged: List[Tuple[int, int]] = [remove_ranges[0]]
+        for s, e in remove_ranges[1:]:
+            prev_s, prev_e = merged[-1]
+            if s <= prev_e:
+                merged[-1] = (prev_s, max(prev_e, e))
+            else:
+                merged.append((s, e))
+    else:
+        merged = []
+
+    # Build character keep mask
+    keep = [True] * len(text)
+    removed_line_flags = set()
+    for s, e in merged:
+        # Track which lines had removals
+        line_start = text.rfind("\n", 0, s) + 1
+        for idx in range(s, e):
+            keep[idx] = False
+        removed_line_flags.add(line_start)
+
+    # Drop lines that became empty, promo-only, or channel-signature pipe lines
+    # (e.g. "📢 ProHub Ethiopia 🇪🇹 | @ProHubEthiopia" -> "📢 ProHub Ethiopia 🇪🇹 |")
+    pos = 0
+    for line in text.splitlines(keepends=True):
+        line_len = len(line)
+        content_len = len(line.rstrip("\r\n"))
+        if pos in removed_line_flags:
+            orig_content = text[pos : pos + content_len]
+            remaining = "".join(text[pos + j] for j in range(content_len) if keep[pos + j]).strip()
+            has_kept_link = any(pos <= ks < pos + content_len for ks, _ in kept_link_char_ranges)
+            is_channel_sig = (not has_kept_link) and (
+                remaining.endswith("|")
+                or remaining.startswith("|")
+                or ("|" in orig_content and "@" in orig_content)
+            )
+            if not remaining or _PROMO_ONLY_LINE_RE.match(remaining) or is_channel_sig:
+                for j in range(line_len):
+                    keep[pos + j] = False
+        pos += line_len
+
+    # Reconstruct text & build old-char -> new-char prefix map
+    old_to_new_u16 = [0] * (len(text) + 1)
+    out_chars: List[str] = []
+    new_u16 = 0
+    consecutive_newlines = 0
+    for idx, ch in enumerate(text):
+        old_to_new_u16[idx] = new_u16
+        if not keep[idx]:
+            continue
+        if ch == "\n":
+            consecutive_newlines += 1
+            if consecutive_newlines > 2:
+                continue
+        else:
+            if ch not in (" ", "\t", "\r"):
+                consecutive_newlines = 0
+        out_chars.append(ch)
+        new_u16 += 2 if ord(ch) > 0xFFFF else 1
+    old_to_new_u16[len(text)] = new_u16
+
+    cleaned_text = "".join(out_chars).strip()
+    # Account for any leading whitespace stripped
+    raw_joined = "".join(out_chars)
+    leading_stripped = len(raw_joined) - len(raw_joined.lstrip())
+    lead_u16 = _utf16_len(raw_joined[:leading_stripped]) if leading_stripped else 0
+    max_u16 = _utf16_len(cleaned_text)
+
+    if not ent_list:
+        return cleaned_text, entities
+
+    new_entities = []
+    for i, ent in enumerate(ent_list):
+        if i in dropped_entity_indices:
+            continue
+        off = getattr(ent, "offset", 0)
+        length = getattr(ent, "length", 0)
+        s_char = u16_to_char.get(off)
+        e_char = u16_to_char.get(off + length)
+        if s_char is None or e_char is None:
+            continue
+        new_s = max(0, old_to_new_u16[s_char] - lead_u16)
+        new_e = min(max_u16, old_to_new_u16[e_char] - lead_u16)
+        if new_e <= new_s:
+            continue
+        cloned = _clone_entity_with_range(ent, new_s, new_e - new_s)
+        if cloned is not None:
+            new_entities.append(cloned)
+
+    return cleaned_text, (new_entities or None)
+
+
 def extract_apply_buttons(messages, source_channels: List[Union[int, str]]):
-    """Extract inline URL buttons (e.g. Apply Now) while skipping channel-promo buttons."""
-    promo_words = ("join", "subscribe", "follow", "advertise", "promo", "share")
+    """Extract inline URL buttons strictly for apply links and forms, skipping channel/promo buttons."""
     source_handles = {
         str(ch).lstrip("@").lower()
         for ch in source_channels
@@ -378,11 +939,12 @@ def extract_apply_buttons(messages, source_channels: List[Union[int, str]]):
                 if not url:
                     continue
                 btn_text = getattr(btn, "text", "") or ""
-                btn_text_lower = btn_text.lower()
-                url_lower = url.lower()
-                if any(word in btn_text_lower for word in promo_words):
-                    continue
-                if any(f"t.me/{handle}" in url_lower for handle in source_handles):
+                if not is_apply_or_form_link(
+                    url,
+                    anchor_text=btn_text,
+                    context_text=btn_text,
+                    source_handles=source_handles,
+                ):
                     continue
                 row_buttons.append({"text": btn_text, "url": url})
             if row_buttons:
@@ -670,8 +1232,11 @@ async def main() -> None:
             msg.entities,
             cfg["custom_footer"],
             max_length=1024 if has_sendable_media else 4096,
+            source_channels=cfg["source_channels"],
+            custom_header=cfg["custom_header"],
+            source_label=source_label if cfg["include_source"] else None,
         )
-        if not has_sendable_media and not text:
+        if not has_sendable_media and (not text or not (msg.message or "").strip()):
             logger.info("Skipped empty message %s from %s.", msg.id, source_label)
             return
 
@@ -734,12 +1299,16 @@ async def main() -> None:
                 logger.info("Skipped non-job album (%s).", reason)
                 return
 
+        source_label = format_source_label(event)
         caption_msg = next((m for m in messages if m.message), messages[0])
         text, entities = build_text_and_entities(
             caption_msg.message,
             caption_msg.entities,
             cfg["custom_footer"],
             max_length=1024,
+            source_channels=cfg["source_channels"],
+            custom_header=cfg["custom_header"],
+            source_label=source_label if cfg["include_source"] else None,
         )
         files = [m.media for m in messages if m.media is not None]
         if not files:
@@ -754,7 +1323,6 @@ async def main() -> None:
         async def _send():
             await send_media_via_poster(messages, text, entities, buttons=buttons)
 
-        source_label = format_source_label(event)
         try:
             await repost_if_unique(
                 combined_text,
@@ -769,6 +1337,16 @@ async def main() -> None:
     if inspect.isawaitable(start_res):
         await start_res
     me = await client.get_me()
+    if getattr(me, "bot", False):
+        logger.error(
+            "This Telethon session is authenticated as a BOT. Source-channel history "
+            "and polling require a USER account. Set SESSION_NAME=hustlex_user_session "
+            "in .env (or another new session name), restart, and sign in with your "
+            "personal Telegram phone number. Keep BOT_TOKEN for posting to the target channel."
+        )
+        await client.disconnect()
+        dedup.close()
+        return
     logger.info("Logged in as %s (@%s)", me.first_name, me.username or "no_username")
 
     if bot_poster is not None:

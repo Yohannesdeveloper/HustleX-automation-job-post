@@ -4,7 +4,7 @@ Automatically watches one or more source Telegram channels and reposts new job p
 
 ## 1. Get Telegram API Credentials
 
-1. Go to [https://my.telegram.org](https://my.telegram.org) and log in with your phone number.
+1. Go to [https://my.telegram.org](https://my.telegram.org) and log in with your prun devhone number.
 2. Click **API development tools**.
 3. Create an app (any app title/short name, e.g. `JobReposter`).
 4. Copy your **App api_id** and **App api_hash**.
