@@ -1498,6 +1498,34 @@ async def main() -> None:
     )
     if cfg["keywords"]:
         logger.info("Filtering by keywords: %s", cfg["keywords"])
+    run_once = ("--once" in sys.argv) or os.getenv("RUN_ONCE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    once_limit = int(os.getenv("ONCE_FETCH_LIMIT", "10").strip() or "10")
+
+    if run_once:
+        logger.info("Running in one-shot mode (checking last %d messages per channel)...", once_limit)
+        try:
+            for ch in cfg["source_channels"]:
+                try:
+                    entity = await client.get_entity(ch)
+                    chat_id = utils.get_peer_id(entity)
+                    label = f"@{entity.username}" if getattr(entity, "username", None) else str(ch)
+                    recent = await client.get_messages(entity, limit=once_limit)
+                    for m in reversed(recent):
+                        await process_single_message(m, chat_id, label)
+                    await asyncio.sleep(0.5)
+                except Exception as exc:
+                    logger.warning("Failed one-shot fetch for %s: %s", ch, exc)
+        finally:
+            await client.disconnect()
+            dedup.close()
+        logger.info("One-shot run complete.")
+        return
+
     watched_entities: List[Tuple[int, str, object]] = []
     for ch in cfg["source_channels"]:
         try:

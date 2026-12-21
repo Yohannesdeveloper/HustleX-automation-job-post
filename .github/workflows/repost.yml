@@ -1,0 +1,42 @@
+name: HustleX Job Reposter
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: hustlex-job-reposter
+  cancel-in-progress: false
+
+jobs:
+  repost:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run job reposter once
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          SESSION_STRING: ${{ secrets.SESSION_STRING }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          SOURCE_CHANNELS: ${{ secrets.SOURCE_CHANNELS }}
+          TARGET_CHANNEL: ${{ secrets.TARGET_CHANNEL }}
+          JOB_KEYWORDS: ${{ secrets.JOB_KEYWORDS }}
+          CUSTOM_HEADER: ${{ secrets.CUSTOM_HEADER }}
+          INCLUDE_SOURCE_ATTRIBUTION: ${{ secrets.INCLUDE_SOURCE_ATTRIBUTION }}
+          CUSTOM_FOOTER: ${{ secrets.CUSTOM_FOOTER }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: python bot.py --once
