@@ -1,0 +1,29 @@
+services:
+  - type: worker
+    name: hustlex-job-bot
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: SESSION_STRING
+        sync: false
+      - key: BOT_TOKEN
+        sync: false
+      - key: SOURCE_CHANNELS
+        sync: false
+      - key: TARGET_CHANNEL
+        sync: false
+      - key: CUSTOM_HEADER
+        sync: false
+      - key: INCLUDE_SOURCE_ATTRIBUTION
+        value: "true"
+      - key: CUSTOM_FOOTER
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_KEY
+        sync: false

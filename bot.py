@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from typing import List, Optional, Tuple, Union
@@ -19,6 +20,7 @@ from typing import List, Optional, Tuple, Union
 from dotenv import load_dotenv
 from telethon import TelegramClient, events, functions, utils
 from telethon.errors import FloodWaitError
+from telethon.sessions import StringSession
 from telethon.tl.types import MessageEntityBold, MessageMediaWebPage
 
 logging.basicConfig(
@@ -71,6 +73,7 @@ def load_config() -> dict:
         "api_hash": api_hash,
         # Use a separate session authenticated as a real Telegram user, not as a bot.
         "session_name": os.getenv("SESSION_NAME", "hustlex_user_session").strip() or "hustlex_user_session",
+        "session_string": os.getenv("SESSION_STRING", "").strip(),
         "source_channels": source_channels,
         "target_channel": target_channel,
         "keywords": keywords,
@@ -79,6 +82,8 @@ def load_config() -> dict:
         "include_source": os.getenv("INCLUDE_SOURCE_ATTRIBUTION", "true").strip().lower()
         in ("1", "true", "yes", "on"),
         "dedup_db": os.getenv("DEDUP_DB", "seen_jobs.db").strip() or "seen_jobs.db",
+        "supabase_url": os.getenv("SUPABASE_URL", "").strip().rstrip("/"),
+        "supabase_key": os.getenv("SUPABASE_KEY", "").strip(),
         "dedup_days": int(os.getenv("DEDUP_DAYS", "30").strip() or "30"),
         "dedup_similarity": float(os.getenv("DEDUP_SIMILARITY", "0.85").strip() or "0.85"),
         "filter_jobs_only": os.getenv("FILTER_JOBS_ONLY", "true").strip().lower()
@@ -300,6 +305,115 @@ class JobDeduplicator:
 
     def close(self) -> None:
         self.conn.close()
+
+
+class SupabaseJobDeduplicator:
+    """Persistent Supabase PostgREST-backed deduplicator for cloud deployments."""
+
+    def __init__(
+        self,
+        supabase_url: str,
+        supabase_key: str,
+        max_age_days: int = 30,
+        similarity_threshold: float = 0.85,
+    ):
+        self.rest_base = f"{supabase_url.rstrip('/')}/rest/v1"
+        self.supabase_key = supabase_key
+        self.max_age_days = max_age_days
+        self.similarity_threshold = similarity_threshold
+        self.prune()
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload=None,
+        extra_headers: Optional[dict] = None,
+    ):
+        url = f"{self.rest_base}{path}"
+        headers = {
+            "apikey": self.supabase_key,
+            "Authorization": f"Bearer {self.supabase_key}",
+            "Content-Type": "application/json",
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            body = resp.read().decode("utf-8").strip()
+            return json.loads(body) if body else None
+
+    def prune(self) -> None:
+        cutoff = time.time() - (self.max_age_days * 86400)
+        try:
+            self._request("DELETE", f"/seen_jobs?created_at=lt.{cutoff}")
+            self._request("DELETE", f"/seen_media?created_at=lt.{cutoff}")
+        except Exception as exc:
+            logger.warning("Failed to prune old Supabase dedup rows: %s", exc)
+
+    def is_duplicate(self, raw_text: str, media_keys: List[str]) -> Tuple[bool, str]:
+        """Return (True, reason) if this post matches a previously reposted job."""
+        norm = normalize_for_dedup(raw_text)
+        if norm:
+            text_hash = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+            rows = self._request(
+                "GET",
+                f"/seen_jobs?select=text_hash&text_hash=eq.{text_hash}&limit=1",
+            )
+            if rows:
+                return True, "exact text match"
+
+            if len(norm) >= 40:
+                recent = (
+                    self._request(
+                        "GET",
+                        "/seen_jobs?select=norm_text&order=created_at.desc&limit=300",
+                    )
+                    or []
+                )
+                for row in recent:
+                    prev_text = row.get("norm_text", "")
+                    if len(prev_text) < 40:
+                        continue
+                    ratio = difflib.SequenceMatcher(None, norm, prev_text).ratio()
+                    if ratio >= self.similarity_threshold:
+                        return True, f"similar text ({ratio:.0%})"
+        elif media_keys:
+            quoted = ",".join(urllib.parse.quote(k, safe="") for k in media_keys)
+            rows = self._request(
+                "GET",
+                f"/seen_media?select=media_key&media_key=in.({quoted})&limit=1",
+            )
+            if rows:
+                return True, "duplicate media"
+
+        return False, ""
+
+    def mark_seen(self, raw_text: str, media_keys: List[str]) -> None:
+        """Record a reposted job in Supabase so future duplicates are skipped."""
+        now = time.time()
+        norm = normalize_for_dedup(raw_text)
+        if norm:
+            text_hash = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+            self._request(
+                "POST",
+                "/seen_jobs?on_conflict=text_hash",
+                payload={"text_hash": text_hash, "norm_text": norm, "created_at": now},
+                extra_headers={"Prefer": "resolution=ignore-duplicates"},
+            )
+        if media_keys:
+            self._request(
+                "POST",
+                "/seen_media?on_conflict=media_key",
+                payload=[
+                    {"media_key": key, "created_at": now} for key in media_keys
+                ],
+                extra_headers={"Prefer": "resolution=ignore-duplicates"},
+            )
+
+    def close(self) -> None:
+        pass
 
 
 def matches_keywords(text: str, keywords: List[str]) -> bool:
@@ -1152,15 +1266,26 @@ def format_source_label(event) -> str:
 
 async def main() -> None:
     cfg = load_config()
-    dedup = JobDeduplicator(
-        db_path=cfg["dedup_db"],
-        max_age_days=cfg["dedup_days"],
-        similarity_threshold=cfg["dedup_similarity"],
-    )
+    if cfg["supabase_url"] and cfg["supabase_key"]:
+        dedup = SupabaseJobDeduplicator(
+            supabase_url=cfg["supabase_url"],
+            supabase_key=cfg["supabase_key"],
+            max_age_days=cfg["dedup_days"],
+            similarity_threshold=cfg["dedup_similarity"],
+        )
+        logger.info("Using Supabase deduplication store (%s).", cfg["supabase_url"])
+    else:
+        dedup = JobDeduplicator(
+            db_path=cfg["dedup_db"],
+            max_age_days=cfg["dedup_days"],
+            similarity_threshold=cfg["dedup_similarity"],
+        )
+        logger.info("Using local SQLite deduplication store (%s).", cfg["dedup_db"])
     dedup_lock = asyncio.Lock()
     last_seen_msg_id: dict[int, int] = {}
     processed_msg_keys: set[tuple[int, int]] = set()
-    client = TelegramClient(cfg["session_name"], cfg["api_id"], cfg["api_hash"])
+    session = StringSession(cfg["session_string"]) if cfg["session_string"] else cfg["session_name"]
+    client = TelegramClient(session, cfg["api_id"], cfg["api_hash"])
     bot_poster = TelegramBotPoster(cfg["bot_token"]) if cfg["bot_token"] else None
 
     async def send_media_via_poster(media_messages, caption: str, entities, buttons=None) -> None:
