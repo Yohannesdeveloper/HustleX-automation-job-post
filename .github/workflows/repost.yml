@@ -1,6 +1,6 @@
 name: HustleX Job Reposter
 
-on:
+'on':
   schedule:
       - cron: "2/5 * * * *"
   workflow_dispatch:
