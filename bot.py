@@ -1,6 +1,9 @@
 import asyncio
 import difflib
+import email
 import hashlib
+import html
+import imaplib
 import inspect
 import json
 import logging
@@ -15,6 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from html.parser import HTMLParser
 from typing import List, Optional, Tuple, Union
 
 from dotenv import load_dotenv
@@ -90,6 +94,10 @@ def load_config() -> dict:
         in ("1", "true", "yes", "on"),
         "min_job_text_length": int(os.getenv("MIN_JOB_TEXT_LENGTH", "40").strip() or "40"),
         "bot_token": os.getenv("BOT_TOKEN", "").strip(),
+        "linkedin_imap_host": os.getenv("LINKEDIN_IMAP_HOST", "imap.gmail.com").strip() or "imap.gmail.com",
+        "linkedin_email_user": os.getenv("LINKEDIN_EMAIL_USER", "").strip(),
+        "linkedin_email_password": os.getenv("LINKEDIN_EMAIL_PASSWORD", "").strip(),
+        "linkedin_poll_interval": int(os.getenv("LINKEDIN_POLL_INTERVAL", "300").strip() or "300"),
     }
 
 
@@ -136,6 +144,14 @@ _JOB_GENERAL_SIGNALS = (
     "on-site",
     "internship",
     "intern",
+    "hackathon",
+    "datathon",
+    "ideathon",
+    "buildathon",
+    "fellowship",
+    "scholarship",
+    "bootcamp",
+    "coding challenge",
     "freelance",
     "contract",
     "bachelor",
@@ -417,11 +433,15 @@ class SupabaseJobDeduplicator:
 
 
 def matches_keywords(text: str, keywords: List[str]) -> bool:
-    """Return True if no keywords are configured or if any keyword appears in text."""
+    """Return True if no keywords are configured or if any keyword matches as a distinct term."""
     if not keywords:
         return True
     lowered = (text or "").lower()
-    return any(kw in lowered for kw in keywords)
+    for kw in keywords:
+        pattern = rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])"
+        if re.search(pattern, lowered):
+            return True
+    return False
 
 
 def _shift_entities_utf16(entities, offset_delta: int):
@@ -452,6 +472,12 @@ def build_text_and_entities(
     """Strip non-apply/non-form links, then add optional header, source attribution, and footer."""
     cleaned_body, cleaned_entities = strip_non_apply_links(
         message_text or "", entities, source_channels=source_channels
+    )
+    # Strip personal email greeting lines like "Hi Yohannes," if present
+    cleaned_body = re.sub(
+        r"(?im)^(?:hi|hello)\s+[a-z]{2,30}[,!]?\s*(?:\r?\n)+",
+        "",
+        cleaned_body,
     )
     body = cleaned_body.strip()
 
@@ -1264,6 +1290,205 @@ def format_source_label(event) -> str:
     return str(chat_id) if chat_id is not None else "unknown"
 
 
+_LINKEDIN_JOB_ID_RE = re.compile(
+    r"https?://(?:[a-z0-9-]+\.)?linkedin\.com/(?:comm/)?jobs/view/(\d+)",
+    re.IGNORECASE,
+)
+
+
+class _LinkedInJobHTMLParser(HTMLParser):
+    """Extract LinkedIn job URLs and their visible anchor/surrounding text from alert emails."""
+
+    def __init__(self):
+        super().__init__()
+        self._in_a = False
+        self._cur_href = ""
+        self._cur_text: List[str] = []
+        self._skip_depth = 0
+        self.anchors: List[Tuple[str, str]] = []
+        self.text_chunks: List[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t in ("script", "style", "head"):
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if t == "a":
+            href = dict(attrs).get("href", "")
+            self._in_a = True
+            self._cur_href = href
+            self._cur_text = []
+        elif t in ("br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4"):
+            self.text_chunks.append("\n")
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in ("script", "style", "head"):
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth:
+            return
+        if t == "a" and self._in_a:
+            anchor_text = _WHITESPACE_RE.sub(" ", "".join(self._cur_text)).strip()
+            if self._cur_href:
+                self.anchors.append((self._cur_href, anchor_text))
+            self._in_a = False
+            self._cur_href = ""
+            self._cur_text = []
+        elif t in ("p", "div", "tr", "li", "h1", "h2", "h3", "h4"):
+            self.text_chunks.append("\n")
+
+    def handle_data(self, data):
+        if self._skip_depth:
+            return
+        if self._in_a:
+            self._cur_text.append(data)
+        self.text_chunks.append(data)
+
+
+def parse_linkedin_alert_email(raw_bytes: bytes) -> List[dict]:
+    """Parse a raw LinkedIn Job Alert email into a list of {job_id, url, title, details} dicts."""
+    msg = email.message_from_bytes(raw_bytes)
+    html_parts: List[str] = []
+    text_parts: List[str] = []
+
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_maintype() == "multipart":
+                continue
+            ctype = part.get_content_type()
+            payload = part.get_payload(decode=True)
+            if not payload:
+                continue
+            charset = part.get_content_charset() or "utf-8"
+            decoded = payload.decode(charset, errors="replace")
+            if ctype == "text/html":
+                html_parts.append(decoded)
+            elif ctype == "text/plain":
+                text_parts.append(decoded)
+    else:
+        payload = msg.get_payload(decode=True)
+        if payload:
+            charset = msg.get_content_charset() or "utf-8"
+            decoded = payload.decode(charset, errors="replace")
+            if msg.get_content_type() == "text/html":
+                html_parts.append(decoded)
+            else:
+                text_parts.append(decoded)
+
+    jobs_by_id: dict[str, dict] = {}
+    if html_parts:
+        parser = _LinkedInJobHTMLParser()
+        parser.feed("\n".join(html_parts))
+        full_text = html.unescape("".join(parser.text_chunks))
+        lines = [_WHITESPACE_RE.sub(" ", ln).strip() for ln in full_text.splitlines()]
+        lines = [ln for ln in lines if ln]
+
+        for href, anchor_text in parser.anchors:
+            m = _LINKEDIN_JOB_ID_RE.search(href)
+            if not m:
+                continue
+            job_id = m.group(1)
+            clean_url = f"https://www.linkedin.com/jobs/view/{job_id}/"
+            title = html.unescape(anchor_text).strip()
+            low_title = title.lower()
+            if (
+                not title
+                or low_title in ("view job", "apply", "apply now", "see all jobs")
+                or low_title.startswith(("hi ", "hello ", "new jobs", "your job alert"))
+            ):
+                continue
+
+            details = ""
+            for idx, ln in enumerate(lines):
+                if title in ln:
+                    extra = [
+                        cand
+                        for cand in lines[idx + 1 : idx + 3]
+                        if cand
+                        and not cand.lower().startswith(
+                            ("view job", "apply", "see all", "unsubscribe", "hi ", "hello ", "new jobs", "your job alert")
+                        )
+                        and len(cand) <= 120
+                    ]
+                    if extra:
+                        details = " • ".join(extra)
+                    break
+
+            if job_id not in jobs_by_id:
+                jobs_by_id[job_id] = {
+                    "job_id": job_id,
+                    "url": clean_url,
+                    "title": title,
+                    "details": details,
+                }
+
+    if not jobs_by_id and text_parts:
+        plain = "\n".join(text_parts)
+        plain_lines = [ln.strip() for ln in plain.splitlines() if ln.strip()]
+        for idx, ln in enumerate(plain_lines):
+            m = _LINKEDIN_JOB_ID_RE.search(ln)
+            if not m:
+                continue
+            job_id = m.group(1)
+            if job_id in jobs_by_id:
+                continue
+            clean_url = f"https://www.linkedin.com/jobs/view/{job_id}/"
+            title = plain_lines[idx - 1] if idx > 0 else f"LinkedIn Job {job_id}"
+            jobs_by_id[job_id] = {
+                "job_id": job_id,
+                "url": clean_url,
+                "title": title,
+                "details": "",
+            }
+
+    return list(jobs_by_id.values())
+
+
+def fetch_linkedin_alert_jobs(host: str, user: str, password: str) -> List[dict]:
+    """Fetch unread LinkedIn Job Alert emails via IMAP and extract job listings."""
+    if not user or not password:
+        return []
+
+    extracted: List[dict] = []
+    mail = imaplib.IMAP4_SSL(host, timeout=20)
+    try:
+        mail.login(user, password)
+        status, _ = mail.select("INBOX")
+        if status != "OK":
+            return []
+        status, data = mail.search(None, "UNSEEN", "FROM", "jobalerts-noreply@linkedin.com")
+        if status != "OK" or not data or not data[0]:
+            return []
+
+        # Process up to the 5 most recent unread alerts per poll to avoid flooding the channel
+        for msg_num in data[0].split()[-5:]:
+            status, msg_data = mail.fetch(msg_num, "(RFC822)")
+            if status != "OK" or not msg_data:
+                continue
+            raw_bytes = next(
+                (item[1] for item in msg_data if isinstance(item, tuple) and len(item) > 1),
+                None,
+            )
+            if not raw_bytes:
+                continue
+            extracted.extend(parse_linkedin_alert_email(raw_bytes))
+            mail.store(msg_num, "+FLAGS", "\\Seen")
+    finally:
+        try:
+            mail.close()
+        except Exception:
+            pass
+        try:
+            mail.logout()
+        except Exception:
+            pass
+
+    return extracted
+
+
 async def main() -> None:
     cfg = load_config()
     if cfg["supabase_url"] and cfg["supabase_key"]:
@@ -1285,7 +1510,14 @@ async def main() -> None:
     last_seen_msg_id: dict[int, int] = {}
     processed_msg_keys: set[tuple[int, int]] = set()
     session = StringSession(cfg["session_string"]) if cfg["session_string"] else cfg["session_name"]
-    client = TelegramClient(session, cfg["api_id"], cfg["api_hash"])
+    client = TelegramClient(
+        session,
+        cfg["api_id"],
+        cfg["api_hash"],
+        connection_retries=-1,
+        retry_delay=5,
+        auto_reconnect=True,
+    )
     bot_poster = TelegramBotPoster(cfg["bot_token"]) if cfg["bot_token"] else None
 
     async def send_media_via_poster(media_messages, caption: str, entities, buttons=None) -> None:
@@ -1506,6 +1738,74 @@ async def main() -> None:
     )
     once_limit = int(os.getenv("ONCE_FETCH_LIMIT", "10").strip() or "10")
 
+    async def process_linkedin_alerts() -> None:
+        if not cfg["linkedin_email_user"] or not cfg["linkedin_email_password"]:
+            return
+        try:
+            jobs = await asyncio.to_thread(
+                fetch_linkedin_alert_jobs,
+                cfg["linkedin_imap_host"],
+                cfg["linkedin_email_user"],
+                cfg["linkedin_email_password"],
+            )
+        except Exception as exc:
+            logger.warning("LinkedIn email alert check failed: %s", exc)
+            return
+
+        for job in jobs:
+            raw_body = job["title"]
+            if job.get("details"):
+                raw_body += f"\n{job['details']}"
+            raw_body += f"\n\nApply on LinkedIn: {job['url']}"
+
+            if not matches_keywords(raw_body, cfg["keywords"]):
+                logger.info("Skipped LinkedIn job '%s' (did not match JOB_KEYWORDS).", job["title"])
+                continue
+
+            text, entities = build_text_and_entities(
+                raw_body,
+                None,
+                cfg["custom_footer"],
+                max_length=4096,
+                source_channels=cfg["source_channels"],
+                custom_header=cfg["custom_header"],
+                source_label="LinkedIn" if cfg["include_source"] else None,
+            )
+            buttons = (
+                [[{"text": "Apply on LinkedIn", "url": job["url"]}]]
+                if bot_poster is not None
+                else None
+            )
+
+            async def _send(post_text=text, post_entities=entities, post_buttons=buttons):
+                if bot_poster is not None:
+                    await bot_poster.send_message(
+                        cfg["target_channel"],
+                        text=post_text,
+                        entities=post_entities,
+                        link_preview=False,
+                        buttons=post_buttons,
+                    )
+                else:
+                    await send_with_retry(
+                        lambda: client.send_message(
+                            cfg["target_channel"],
+                            message=post_text,
+                            formatting_entities=post_entities,
+                            link_preview=False,
+                        )
+                    )
+
+            try:
+                await repost_if_unique(
+                    raw_body,
+                    [],
+                    f"LinkedIn job {job['job_id']}",
+                    _send,
+                )
+            except Exception as exc:
+                logger.exception("Failed to repost LinkedIn job %s: %s", job["job_id"], exc)
+
     if run_once:
         logger.info("Running in one-shot mode (checking last %d messages per channel)...", once_limit)
         try:
@@ -1520,6 +1820,7 @@ async def main() -> None:
                     await asyncio.sleep(0.5)
                 except Exception as exc:
                     logger.warning("Failed one-shot fetch for %s: %s", ch, exc)
+            await process_linkedin_alerts()
         finally:
             await client.disconnect()
             dedup.close()
@@ -1567,16 +1868,34 @@ async def main() -> None:
                 except Exception as exc:
                     logger.debug("Fallback poll failed for %s: %s", label, exc)
 
+    async def linkedin_poll_loop() -> None:
+        if not cfg["linkedin_email_user"] or not cfg["linkedin_email_password"]:
+            return
+        logger.info(
+            "LinkedIn Job Alert email polling enabled (every %ds).",
+            cfg["linkedin_poll_interval"],
+        )
+        while True:
+            try:
+                await process_linkedin_alerts()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("LinkedIn poll loop error: %s", exc)
+            await asyncio.sleep(max(60, cfg["linkedin_poll_interval"]))
+
     logger.info("Listening for new job posts (real-time + fast poll)... Press Ctrl+C to stop.")
 
     keepalive_task = asyncio.create_task(keepalive_loop())
     poll_task = asyncio.create_task(poll_channels_loop())
+    linkedin_task = asyncio.create_task(linkedin_poll_loop())
     try:
         await client.run_until_disconnected()
     finally:
         keepalive_task.cancel()
         poll_task.cancel()
-        await asyncio.gather(keepalive_task, poll_task, return_exceptions=True)
+        linkedin_task.cancel()
+        await asyncio.gather(keepalive_task, poll_task, linkedin_task, return_exceptions=True)
         dedup.close()
 
 

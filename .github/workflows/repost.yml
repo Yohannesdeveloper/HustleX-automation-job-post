@@ -40,4 +40,7 @@ jobs:
           CUSTOM_FOOTER: ${{ secrets.CUSTOM_FOOTER }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          LINKEDIN_IMAP_HOST: ${{ secrets.LINKEDIN_IMAP_HOST }}
+          LINKEDIN_EMAIL_USER: ${{ secrets.LINKEDIN_EMAIL_USER }}
+          LINKEDIN_EMAIL_PASSWORD: ${{ secrets.LINKEDIN_EMAIL_PASSWORD }}
         run: python bot.py --once
